@@ -1,0 +1,8 @@
+{
+  "name": "HiTV Repo",
+  "description": "HiTV CloudStream plugin repository",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/astamo1/hitv-cloudstream/builds/plugins-ed1bbec6.json"
+  ]
+}
