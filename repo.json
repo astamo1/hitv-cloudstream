@@ -3,6 +3,6 @@
   "description": "HiTV CloudStream plugin repository",
   "manifestVersion": 1,
   "pluginLists": [
-    "https://raw.githubusercontent.com/astamo1/hitv-cloudstream/builds/plugins-ed1bbec6.json"
+    "https://raw.githubusercontent.com/astamo1/hitv-cloudstream/builds/plugins-52e6ecf3.json"
   ]
 }
