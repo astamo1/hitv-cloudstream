@@ -58,11 +58,13 @@ list_name = "plugins-%s.json" % hashlib.sha256(data.encode()).hexdigest()[:8]
 with open(os.path.join(BUILDS, list_name), "w") as f:
     f.write(data)
 
+# repo.json always points at the same plugins.json path, so a new version
+# reaches the app without the user adding the repository again.
 repo = {
     "name": "HiTV Repo",
     "description": "HiTV CloudStream plugin repository",
     "manifestVersion": 1,
-    "pluginLists": [RAW + "/" + list_name],
+    "pluginLists": [RAW + "/plugins.json"],
 }
 with open(os.path.join(BUILDS, "repo.json"), "w") as f:
     json.dump(repo, f, indent=2)
