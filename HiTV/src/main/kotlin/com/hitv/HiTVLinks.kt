@@ -37,6 +37,10 @@ private val SKIP_HOSTS = listOf(
     "bootstrap", "fontawesome"
 )
 
+// Many of the HiTV stream hosts refuse a request without a browser identity.
+private const val DESKTOP_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
 private fun isSkipped(url: String): Boolean {
     val lower = url.lowercase()
     return SKIP_HOSTS.any { lower.contains(it) }
@@ -104,7 +108,7 @@ internal suspend fun MainAPI.collectLinks(
         .findAll(scriptText)
         .forEach { addUrl(it.groupValues[1]) }
 
-    var any = emitMedia(mediaUrls, callback)
+    var any = emitMedia(mediaUrls, data, callback)
     for (u in embedUrls.take(6)) {
         if (runCatching { loadExtractor(u, mainUrl, subtitleCallback, callback) }.getOrDefault(false)) any = true
     }
@@ -131,12 +135,21 @@ internal suspend fun MainAPI.collectLinks(
     return any
 }
 
-internal suspend fun MainAPI.emitMedia(urls: Set<String>, callback: (ExtractorLink) -> Unit): Boolean {
+internal suspend fun MainAPI.emitMedia(
+    urls: Set<String>,
+    referer: String = mainUrl,
+    callback: (ExtractorLink) -> Unit
+): Boolean {
     var any = false
     for (u in urls) {
         val type = if (u.lowercase().contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
         callback(newExtractorLink(source = name, name = name, url = u, type = type) {
-            this.referer = mainUrl
+            this.referer = referer
+            this.headers = mapOf(
+                "User-Agent" to DESKTOP_UA,
+                "Referer" to referer,
+                "Origin" to mainUrl.trimEnd('/')
+            )
             this.quality = getQualityFromName(u)
         })
         any = true
@@ -153,7 +166,7 @@ private suspend fun MainAPI.catchWithWebView(
     val request = runCatching {
         WebViewResolver(
             interceptUrl = MEDIA_REGEX,
-            userAgent = null,
+            userAgent = DESKTOP_UA,
             useOkhttp = false,
             script = CLICK_PLAY_SCRIPT,
             timeout = 40_000L
@@ -170,9 +183,9 @@ private suspend fun MainAPI.catchWithWebView(
             links.forEach(callback)
             return true
         }
-        return emitMedia(setOf(url), callback)
+        return emitMedia(setOf(url), referer, callback)
     }
-    if (url.contains(".mp4", ignoreCase = true)) return emitMedia(setOf(url), callback)
+    if (url.contains(".mp4", ignoreCase = true)) return emitMedia(setOf(url), referer, callback)
     return false
 }
 
