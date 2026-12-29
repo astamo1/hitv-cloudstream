@@ -108,7 +108,7 @@ internal suspend fun fetchDocument(url: String, referer: String? = null): Docume
  * need: browser User-Agent, the page as Referer, and the site cookie when the
  * link is on the same domain.
  */
-internal fun MainAPI.emitMediaLink(
+internal suspend fun MainAPI.emitMediaLink(
     url: String,
     referer: String,
     label: String? = null,
@@ -192,7 +192,8 @@ internal object HiTVBrowser {
             return null
         }
         try {
-            val extra = if (referer.isNullOrBlank()) null else mapOf("Referer" to referer)
+            val extra = HashMap<String, String>()
+            if (!referer.isNullOrBlank()) extra["Referer"] = referer
             webView.loadUrl(url, extra)
         } catch (_: Throwable) {
             return null
