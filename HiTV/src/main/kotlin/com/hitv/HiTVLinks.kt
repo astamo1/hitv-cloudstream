@@ -2,77 +2,70 @@ package com.hitv
 
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.SubtitleFile
-import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.loadExtractor
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 
 /**
  * Links of one HiTV episode or movie.
  *
- * Steps, cheapest first:
- *  1. Read the watch page with the Cloudflare fallback (see HiTVCore).
- *  2. Take every player address in the page: iframes, data-* attributes,
- *     .m3u8 / .mp4 links and player tokens in the scripts.
- *  3. Send each address to CloudStream's extractor list.
- *  4. When nothing is found, open the page and each player in a hidden
- *     WebView and catch the stream request itself.
+ * The episode plays inside the watch page itself. The page asks its API for
+ * the stream, then hands the address to the video player. So the page is
+ * opened in the hidden browser, play and the server buttons are pressed, and
+ * every request the page makes is caught:
  *
- * Every link leaves with browser headers and the site cookie, because HiTV
- * stream hosts refuse a bare request.
+ *  1. Direct stream files (.m3u8, .mp4, ...) go to the app as they are.
+ *  2. API / JSON addresses are read, and the stream address inside is taken.
+ *  3. Embedded players on other hosts go to CloudStream's extractor list.
  */
 
-private val MEDIA_REGEX = Regex("""\.m3u8|\.mp4|\.m3u""")
-
-private val CLICK_PLAY_SCRIPT = """
-    (function() {
-        try {
-            ['.jw-icon-display','.play-button','.btn-play','.vjs-big-play-button',
-             '.pd-play','[class*=play]','[id*=play]'].forEach(function(s){
-                document.querySelectorAll(s).forEach(function(e){
-                    try { e.click(); } catch (_) {}
-                });
-            });
-            document.querySelectorAll('video').forEach(function(v){
-                try { v.muted = true; v.play(); } catch (_) {}
-            });
-        } catch (_) {}
-    })();
-""".trimIndent()
-
-// Hosts that are never a video player.
-private val SKIP_HOSTS = listOf(
-    "google", "gstatic", "cloudflare", "doubleclick", "googletagmanager",
-    "google-analytics", "facebook", "yandex", "clarity.ms", "jquery",
-    "bootstrap", "fontawesome", "hitvweb.org/_next", "cdn.jsdelivr"
+// Addresses that are never a video stream.
+private val NON_MEDIA_EXT = Regex(
+    """\.(js|mjs|css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|eot|otf|map|vtt|srt|aac|m4s|ts|json|wasm|xml|txt)(\?|$)""",
+    RegexOption.IGNORE_CASE
 )
 
-private fun isSkipped(url: String): Boolean {
+// Path words of a site API that returns a stream.
+private val DATA_PATH = Regex(
+    """/api(/|\?|$)|/(stream|streams|play|player|source|sources|video|media|episode|episodes|server|servers|file|files|hls|manifest|resolve|playback|get)(/|\?|$)""",
+    RegexOption.IGNORE_CASE
+)
+
+// URL fields inside a JSON answer.
+private val JSON_URL_FIELD = Regex(
+    """["'](?:url|file|src|source|stream|video|link|hls|playlist|m3u8|mp4|embed|embedUrl|playerUrl|videoUrl|streamUrl|srcUrl)["']\s*:\s*["']([^"']+)["']""",
+    RegexOption.IGNORE_CASE
+)
+
+private val URL_IN_TEXT = Regex("""https?://[^"'\s<>\\)]+""", RegexOption.IGNORE_CASE)
+
+/** True for an API address that may answer with a stream address. */
+private fun isDataUrl(url: String, pageUrl: String): Boolean {
+    if (url == pageUrl) return false
     val lower = url.lowercase()
-    return SKIP_HOSTS.any { lower.contains(it) }
+    if (!lower.startsWith("http")) return false
+    if (isNoiseHost(url)) return false
+    val path = stripQuery(lower)
+    if (NON_MEDIA_EXT.containsMatchIn(path)) return false
+    if (isMediaFileUrl(url)) return false
+    if (lower.contains(SITE_HOST)) return DATA_PATH.containsMatchIn(path)
+    return lower.contains("api.") || lower.contains("/api/") || DATA_PATH.containsMatchIn(path)
 }
 
-private fun isPlayable(url: String): Boolean {
+/** True for an embedded player page on another host. */
+private fun isEmbedUrl(url: String, pageUrl: String): Boolean {
+    if (url == pageUrl) return false
     val lower = url.lowercase()
-    return lower.contains(".m3u8") || lower.contains(".mp4") || lower.contains(".m3u")
-}
-
-/** Addresses of the episode page itself, in the forms the site uses. */
-private fun pageVariants(data: String): List<String> {
-    val list = LinkedHashSet<String>()
-    list.add(data)
-    if (data.contains("episode=")) {
-        list.add(data.replace("episode=", "ep="))
-    }
-    if (data.contains("episode=1")) {
-        list.add(data.substringBefore("?"))
-        list.add(data.replace("episode=1", "episode=0"))
-    }
-    if (!data.contains("season=")) {
-        list.add(if (data.contains("?")) "$data&season=1" else "$data?season=1")
-    }
-    return list.toList()
+    if (!lower.startsWith("http")) return false
+    if (isNoiseHost(url)) return false
+    if (lower.contains(SITE_HOST)) return false
+    if (lower.contains("api.")) return false
+    val path = stripQuery(lower)
+    if (NON_MEDIA_EXT.containsMatchIn(path)) return false
+    if (isMediaFileUrl(url)) return false
+    return Regex("""/(embed|player|iframe|video|watch|play|e|v)(/|\?|$)""").containsMatchIn(path)
 }
 
 internal suspend fun MainAPI.collectLinks(
@@ -80,65 +73,127 @@ internal suspend fun MainAPI.collectLinks(
     subtitleCallback: (SubtitleFile) -> Unit,
     callback: (ExtractorLink) -> Unit
 ): Boolean {
-    var found = false
-    val players = LinkedHashSet<String>()
+    val pageUrl = data
+    val candidates = LinkedHashSet<String>()
 
-    for (page in pageVariants(data)) {
-        val html = fetchHtml(page, mainUrl) ?: continue
-        val doc = runCatching { org.jsoup.Jsoup.parse(html, page) }.getOrNull() ?: continue
+    // 1. Open the watch page in the hidden browser, press play, catch requests.
+    val sniff = HiTVBrowser.sniff(pageUrl, mainUrl, 45_000L)
+    for (raw in sniff.urls) absolutizeUrl(raw)?.let { candidates.add(it) }
 
-        val media = LinkedHashSet<String>()
-        collectFromPage(doc, page, media, players)
-
-        for (url in media) {
-            emitMediaLink(url, page, callback = callback)
-            found = true
-        }
-        if (found) break
-        if (players.isNotEmpty()) break
+    // 2. Take what the finished page holds as well (iframes, scripts, data-*).
+    val html = sniff.html?.takeIf { !isChallengeHtml(it) } ?: fetchHtml(pageUrl, mainUrl)
+    if (!html.isNullOrBlank()) {
+        val doc = runCatching { Jsoup.parse(html, pageUrl) }.getOrNull()
+        if (doc != null) collectFromPage(doc, pageUrl, candidates)
     }
 
-    // Try the extractor list for every player address in the page.
-    if (!found) {
-        for (player in players.take(8)) {
-            val ok = runCatching {
-                loadExtractor(player, data, subtitleCallback, callback)
-            }.getOrDefault(false)
-            if (ok) found = true
-        }
+    val tried = HashSet<String>()
+
+    // Direct stream files first: they are the answer itself.
+    for (u in candidates.toList()) {
+        if (!isMediaFileUrl(u)) continue
+        if (!tried.add(u)) continue
+        if (emitDirect(u, pageUrl, subtitleCallback, callback)) return true
     }
 
-    // Last step: run the page and the players in a hidden browser and catch
-    // the stream request. Many HiTV players build the URL in JavaScript.
-    if (!found) {
-        val targets = LinkedHashSet<String>()
-        targets.addAll(players.take(3))
-        targets.addAll(pageVariants(data).take(2))
-        for (target in targets) {
-            if (catchWithWebView(target, data, subtitleCallback, callback)) {
-                found = true
-                break
-            }
-        }
+    // API / JSON addresses: read them and take the stream address inside.
+    for (u in candidates.filter { isDataUrl(it, pageUrl) }.take(6)) {
+        if (!tried.add(u)) continue
+        if (resolveData(u, pageUrl, 1, tried, subtitleCallback, callback)) return true
     }
 
-    return found
+    // Embedded players on other hosts.
+    for (u in candidates.filter { isEmbedUrl(it, pageUrl) }.take(6)) {
+        if (!tried.add(u)) continue
+        val ok = runCatching {
+            loadExtractor(u, pageUrl, subtitleCallback, callback)
+        }.getOrDefault(false)
+        if (ok) return true
+    }
+    return false
 }
 
-/** Reads one page and adds the media and player addresses it holds. */
-private fun collectFromPage(
-    doc: Document,
-    pageUrl: String,
-    media: MutableSet<String>,
-    players: MutableSet<String>
-) {
-    fun add(rawIn: String?) {
-        var raw = rawIn?.trim()?.replace("\\/", "/")?.replace("&amp;", "&") ?: return
-        if (raw.startsWith("//")) raw = "https:$raw"
-        if (raw.startsWith("/")) raw = BASE_URL.trimEnd('/') + raw
-        if (!raw.startsWith("http")) return
-        if (isSkipped(raw)) return
-        if (isPlayable(raw)) media.add(raw) else players.add(raw)
+/** Sends one direct stream address to the app, or tries the extractor list. */
+private suspend fun MainAPI.emitDirect(
+    url: String,
+    referer: String,
+    subtitleCallback: (SubtitleFile) -> Unit,
+    callback: (ExtractorLink) -> Unit
+): Boolean {
+    val isHls = url.contains(".m3u8", ignoreCase = true) || url.contains(".m3u", ignoreCase = true)
+    if (isHls) {
+        val links = runCatching {
+            M3u8Helper.generateM3u8(name, url, referer = referer)
+        }.getOrDefault(emptyList())
+        if (links.isNotEmpty()) {
+            links.forEach(callback)
+            return true
+        }
+    }
+    if (isHls || isMediaFileUrl(url)) {
+        emitMediaLink(url, referer, callback = callback)
+        return true
+    }
+    return runCatching { loadExtractor(url, referer, subtitleCallback, callback) }.getOrDefault(false)
+}
+
+/**
+ * Reads an API answer: an HLS playlist, or JSON that holds the stream address.
+ * A second API step is followed, because some players get a token first.
+ */
+private suspend fun MainAPI.resolveData(
+    url: String,
+    referer: String,
+    depth: Int,
+    tried: MutableSet<String>,
+    subtitleCallback: (SubtitleFile) -> Unit,
+    callback: (ExtractorLink) -> Unit
+): Boolean {
+    if (depth > 2) return false
+    val text = fetchHtml(url, referer) ?: return false
+    if (text.isBlank()) return false
+
+    // The address itself is an HLS playlist.
+    if (text.trimStart().startsWith("#EXTM3U")) {
+        return emitDirect(url, referer, subtitleCallback, callback)
+    }
+
+    val inner = LinkedHashSet<String>()
+    JSON_URL_FIELD.findAll(text).forEach { m ->
+        absolutizeUrl(m.groupValues[1])?.let { inner.add(it) }
+    }
+    val clean = text.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+    URL_IN_TEXT.findAll(clean).forEach { m ->
+        val u = m.value.trimEnd(',', ';', '}', ']', ')')
+        absolutizeUrl(u)?.let { inner.add(it) }
+    }
+
+    for (u in inner.take(12)) {
+        if (u == url) continue
+        if (!isMediaFileUrl(u)) continue
+        if (!tried.add(u)) continue
+        if (emitDirect(u, referer, subtitleCallback, callback)) return true
+    }
+    if (depth < 2) {
+        for (u in inner.take(12)) {
+            if (u == url || isMediaFileUrl(u)) continue
+            if (!isDataUrl(u, referer)) continue
+            if (!tried.add(u)) continue
+            if (resolveData(u, referer, depth + 1, tried, subtitleCallback, callback)) return true
+        }
+    }
+    return false
+}
+
+/** Adds the player addresses that the finished page HTML holds. */
+private fun collectFromPage(doc: Document, pageUrl: String, into: MutableSet<String>) {
+    fun add(raw: String?) {
+        val u = absolutizeUrl(raw) ?: return
+        if (isNoiseHost(u)) return
+        if (u == pageUrl) return
+        val path = stripQuery(u.lowercase())
+        if (NON_MEDIA_EXT.containsMatchIn(path) && !isMediaFileUrl(u)) return
+        into.add(u)
     }
 
     doc.select("video[src], video source[src], audio[src]").forEach {
@@ -166,60 +221,10 @@ private fun collectFromPage(
             }
         }
 
-    val html = doc.html()
-    Regex("""https?:\\?/\\?/[^"'\s<>\\]+?\.(?:m3u8|mp4|m3u)(?:\?[^"'\s<>\\]*)?""")
-        .findAll(html)
-        .forEach { add(it.value.replace("\\/", "/")) }
-    Regex("""["'](?:file|src|url|source|stream|video|link|hls|playlist)["']\s*:\s*["']([^"']+)["']""")
-        .findAll(html)
-        .forEach { add(it.groupValues[1]) }
-    Regex("""(?:embedUrl|playerUrl|iframeUrl|videoUrl)\s*[:=]\s*["']([^"']+)["']""")
-        .findAll(html)
-        .forEach { add(it.groupValues[1]) }
-    Regex("""["'](/[^"'\s]*(?:/embed/|/player/|/watch/)[^"'\s]*)["']""")
-        .findAll(html)
-        .forEach { add(it.groupValues[1]) }
-
-    if (players.isEmpty() && media.isEmpty()) {
-        // The page itself is the only player we know.
-        players.add(pageUrl)
-    }
-}
-
-/** Opens [playerUrl] in a hidden WebView and catches the stream request. */
-private suspend fun MainAPI.catchWithWebView(
-    playerUrl: String,
-    referer: String,
-    subtitleCallback: (SubtitleFile) -> Unit,
-    callback: (ExtractorLink) -> Unit
-): Boolean {
-    val request = runCatching {
-        WebViewResolver(
-            interceptUrl = MEDIA_REGEX,
-            userAgent = HiTVBrowser.userAgent.ifBlank { DESKTOP_UA },
-            useOkhttp = false,
-            script = CLICK_PLAY_SCRIPT,
-            timeout = 45_000L
-        ).resolveUsingWebView(playerUrl, referer = referer).first
-    }.getOrNull() ?: return false
-
-    val url = request.url.toString()
-    if (url.isBlank() || isSkipped(url)) return false
-
-    if (url.contains(".m3u8", ignoreCase = true)) {
-        val links = runCatching {
-            M3u8Helper.generateM3u8(name, url, referer = referer)
-        }.getOrDefault(emptyList())
-        if (links.isNotEmpty()) {
-            links.forEach(callback)
-            return true
-        }
-        emitMediaLink(url, referer, callback = callback)
-        return true
-    }
-    if (isPlayable(url)) {
-        emitMediaLink(url, referer, callback = callback)
-        return true
-    }
-    return runCatching { loadExtractor(url, referer, subtitleCallback, callback) }.getOrDefault(false)
+    val html = doc.html().replace("\\/", "/").replace("&amp;", "&")
+    Regex(
+        """https?://[^"'\s<>\\)]+?\.(?:m3u8|mp4|mkv|webm|mov|m4v)(?:\?[^"'\s<>\\)]*)?""",
+        RegexOption.IGNORE_CASE
+    ).findAll(html).forEach { add(it.value) }
+    JSON_URL_FIELD.findAll(html).forEach { add(it.groupValues[1]) }
 }
